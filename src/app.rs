@@ -2,7 +2,7 @@ use crate::{
     actors::{Actor, ActorState},
     config::Config,
     opencode::{AgentEvent, AskKind, AskRequest, spawn_ask},
-    world::{Pos, World},
+    world::{COFFEE_STATIONS, Pos, World},
 };
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use std::{
@@ -12,28 +12,47 @@ use std::{
 use tokio::sync::mpsc;
 
 const SECRETARY_ID: usize = 14;
+const MANAGER_ID: usize = 16;
+const COFFEE_INTERVAL: Duration = Duration::from_secs(45);
+const ROAM_INTERVAL: Duration = Duration::from_secs(12);
+const CAFETERIA_INTERVAL: Duration = Duration::from_secs(18);
+const CAFETERIA_VISIT: Duration = Duration::from_secs(30);
+const MEETING_TABLE: Pos = (44, 2);
+const RANDOM_STAFF_START: usize = 17;
+const CHATTER_INTERVAL: Duration = Duration::from_secs(9);
+const CHATTER_LINES: [&str; 6] = [
+    "This queue never ends!",
+    "Sipping coffee ☕",
+    "Tea break, anyone?",
+    "Three tickets left today.",
+    "The hallway tree is lovely.",
+    "We need more snacks in here.",
+];
 
 const SCENARIOS: &[(usize, usize, &str)] = &[
-    (0, 1, "the onboarding spec"),
-    (1, 4, "the failing integration test"),
-    (4, 2, "the cramped settings layout"),
-    (2, 3, "the release notes"),
-    (3, 0, "the interview notes"),
-    (6, 7, "the flaky build pipeline"),
-    (8, 9, "the sprint roadmap"),
-    (10, 11, "the data retention policy"),
-    (12, 13, "the regression suite"),
-    (7, 15, "the new hire checklist"),
-    (5, 2, "the onboarding screens"),
-    (7, 11, "the deployment rollback"),
-    (1, 6, "the API contract"),
-    (3, 9, "the changelog wording"),
+    (MANAGER_ID, 1, "the sprint backlog"),
+    (MANAGER_ID, 2, "the design system"),
+    (MANAGER_ID, 3, "the release notes"),
+    (MANAGER_ID, 4, "the test coverage"),
+    (MANAGER_ID, 10, "the threat model"),
+    (MANAGER_ID, 11, "the pentest findings"),
+    (MANAGER_ID, 0, "the research brief"),
+    (MANAGER_ID, 9, "the roadmap"),
+    (MANAGER_ID, 12, "the regression suite"),
+    (MANAGER_ID, 13, "the automation flake"),
+    (MANAGER_ID, 17, "the security checklist"),
+    (MANAGER_ID, 21, "the build pipeline"),
+    (MANAGER_ID, 27, "the cafeteria supplies"),
+    (MANAGER_ID, 28, "the visitor log"),
+    (MANAGER_ID, 25, "the lab equipment"),
+    (MANAGER_ID, 19, "the meeting notes"),
 ];
 
 pub struct Chat {
     pub target: usize,
     pub input: String,
     pub meeting: bool,
+    pub broadcast: bool,
     pub room: Option<&'static str>,
 }
 
@@ -65,12 +84,19 @@ pub struct App {
     pub chat: Option<Chat>,
     pub help: bool,
     pub info: bool,
+    pub todos: bool,
     pub should_quit: bool,
     pub next_auto: Instant,
     pub conversation: Option<Conversation>,
     meeting_messages: Vec<String>,
     tx: mpsc::UnboundedSender<AgentEvent>,
     auto_index: usize,
+    next_coffee: Instant,
+    next_roam: Instant,
+    next_cafeteria: Instant,
+    cafeteria_index: usize,
+    next_chatter: Instant,
+    chatter_index: usize,
 }
 
 impl App {
@@ -78,29 +104,47 @@ impl App {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut log = VecDeque::new();
         log.push_front(
-            "Welcome, owner. WASD moves, T gives staff in this office a task, E calls or joins a meeting, I shows staff info."
+            "Welcome, owner. WASD moves, T assigns a task to the whole team, E meets staff in your room."
+                .to_string(),
+        );
+        log.push_front(
+            "The office manager walks between rooms; other staff take turns visiting the cafeteria."
+                .to_string(),
+        );
+        log.push_front(
+            "Press P to see the todo lists for everyone in the room you are standing in."
                 .to_string(),
         );
         log.push_front("Agents use your existing opencode credentials.".to_string());
-        log.push_front("Mabel, your secretary, brings you updates from the staff.".to_string());
+        log.push_front(
+            "Malfoid, your secretary, brings you updates from the staff. Stand near your computer and press Space to call Malfoid."
+                .to_string(),
+        );
 
         (
             Self {
                 cfg,
                 world: World::new(),
                 actors: Actor::office_staff(),
-                player: (50, 3),
+                player: (59, 3),
                 log,
                 log_scroll: 0,
                 chat: None,
                 help: false,
                 info: false,
+                todos: false,
                 should_quit: false,
                 next_auto: Instant::now() + Duration::from_secs(10),
                 conversation: None,
                 meeting_messages: Vec::new(),
                 tx,
                 auto_index: 0,
+                next_coffee: Instant::now() + COFFEE_INTERVAL,
+                next_roam: Instant::now() + ROAM_INTERVAL,
+                next_cafeteria: Instant::now() + CAFETERIA_INTERVAL,
+                cafeteria_index: 0,
+                next_chatter: Instant::now() + CHATTER_INTERVAL,
+                chatter_index: 0,
             },
             rx,
         )
@@ -122,14 +166,24 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Char('i') | KeyCode::Char('I') => self.info = !self.info,
-            KeyCode::Esc => {}
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                self.info = !self.info;
+                self.todos = false;
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                self.todos = !self.todos;
+                self.info = false;
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => self.request_secretary_update(),
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.approve_pending_directly(),
+            KeyCode::Esc => self.todos = false,
             KeyCode::Char('w') | KeyCode::Up => self.move_player(0, -1),
             KeyCode::Char('a') | KeyCode::Left => self.move_player(-1, 0),
             KeyCode::Char('s') | KeyCode::Down => self.move_player(0, 1),
             KeyCode::Char('d') | KeyCode::Right => self.move_player(1, 0),
             KeyCode::Char('t') | KeyCode::Char('T') => self.open_chat(),
             KeyCode::Char('e') | KeyCode::Char('E') => self.handle_meeting(),
+            KeyCode::Char(' ') => self.open_secretary_chat(),
             _ => {}
         }
     }
@@ -198,6 +252,61 @@ impl App {
             }
         }
 
+        let mut started_drinking = Vec::new();
+        for actor in self.actors.iter_mut() {
+            if let Some(until) = actor.coffee_until
+                && actor.path.is_empty()
+                && actor.state != ActorState::Drinking
+            {
+                let drinking_here = COFFEE_STATIONS.iter().any(|station| {
+                    let dx = (station.0 - actor.pos.0).abs();
+                    let dy = (station.1 - actor.pos.1).abs();
+                    dx + dy <= 2
+                });
+                if drinking_here && now < until {
+                    actor.state = ActorState::Drinking;
+                    actor.set_bubble("Coffee break ☕".to_string(), 4, false);
+                    started_drinking.push(actor.name);
+                }
+            }
+        }
+        for name in started_drinking {
+            self.log(format!("{name} is taking coffee near the station."));
+        }
+
+        let mut returning = Vec::new();
+        for (id, actor) in self.actors.iter().enumerate() {
+            if let Some(until) = actor.cafeteria_until
+                && now >= until
+                && actor.path.is_empty()
+            {
+                returning.push((id, actor.desk, actor.name));
+            }
+        }
+        for (id, desk, name) in returning {
+            let actor = &mut self.actors[id];
+            actor.cafeteria_until = None;
+            actor.go_to(&self.world, desk);
+            self.log(format!("{name} is heading back to their desk."));
+        }
+
+        if now >= self.next_cafeteria {
+            self.schedule_cafeteria(now);
+            self.next_cafeteria = now + CAFETERIA_INTERVAL;
+        }
+        if now >= self.next_coffee {
+            self.schedule_coffee(now);
+            self.next_coffee = now + COFFEE_INTERVAL;
+        }
+        if now >= self.next_roam {
+            self.schedule_roam(now);
+            self.next_roam = now + ROAM_INTERVAL;
+        }
+        if now >= self.next_chatter {
+            self.schedule_chatter();
+            self.next_chatter = now + CHATTER_INTERVAL;
+        }
+
         if !self.cfg.no_auto
             && now >= self.next_auto
             && self.conversation.is_none()
@@ -206,6 +315,107 @@ impl App {
         {
             self.schedule_auto(now);
         }
+    }
+
+    fn schedule_coffee(&mut self, now: Instant) {
+        let candidate = self
+            .actors
+            .iter()
+            .enumerate()
+            .find(|(id, actor)| {
+                (*id == MANAGER_ID || *id == SECRETARY_ID)
+                    && !actor.busy
+                    && actor.path.is_empty()
+                    && actor.coffee_until.is_none()
+                    && actor.state != ActorState::Drinking
+            })
+            .map(|(id, _)| id);
+        let Some(id) = candidate else { return };
+        let station = self
+            .world
+            .coffee_near(self.actors[id].pos)
+            .unwrap_or(COFFEE_STATIONS[0]);
+        let spot = self.meeting_spot(station);
+        self.actors[id].go_to(&self.world, spot);
+        self.actors[id].coffee_until = Some(now + COFFEE_INTERVAL / 2);
+        self.log(format!(
+            "{} is heading to the coffee station.",
+            self.actors[id].name
+        ));
+    }
+
+    fn schedule_cafeteria(&mut self, now: Instant) {
+        let candidates: Vec<usize> = self
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(id, actor)| {
+                !matches!(actor.role, "Office Manager")
+                    && *id != SECRETARY_ID
+                    && !actor.busy
+                    && actor.path.is_empty()
+                    && actor.cafeteria_until.is_none()
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let Some(&id) = candidates.get(self.cafeteria_index % candidates.len().max(1)) else {
+            return;
+        };
+        self.cafeteria_index = self.cafeteria_index.wrapping_add(7);
+        let station = COFFEE_STATIONS[self.cafeteria_index % COFFEE_STATIONS.len()];
+        let spot = self.meeting_spot(station);
+        let name = self.actors[id].name;
+        let actor = &mut self.actors[id];
+        actor.go_to(&self.world, spot);
+        actor.coffee_until = Some(now + CAFETERIA_VISIT);
+        actor.cafeteria_until = Some(now + CAFETERIA_VISIT);
+        self.log(format!("{name} is heading to the cafeteria."));
+    }
+
+    fn schedule_roam(&mut self, now: Instant) {
+        let secretary = &mut self.actors[SECRETARY_ID];
+        if secretary.busy || !secretary.path.is_empty() {
+            return;
+        }
+        let targets = [
+            (8, 9),
+            (12, 13),
+            (52, 10),
+            (58, 12),
+            (9, 21),
+            (55, 21),
+            (42, 8),
+            (59, 3),
+        ];
+        let target = targets
+            .into_iter()
+            .cycle()
+            .skip(self.auto_index % targets.len())
+            .find(|pos| self.world.is_walkable(*pos))
+            .unwrap_or((56, 3));
+        secretary.go_to(&self.world, target);
+        secretary.roam_until = Some(now + ROAM_INTERVAL);
+        self.log("Malfoid is walking around supervising the office.".to_string());
+    }
+
+    fn schedule_chatter(&mut self) {
+        let candidates: Vec<usize> = self
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, actor)| {
+                !actor.busy && matches!(actor.state, ActorState::Working | ActorState::Idle)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let Some(&id) = candidates.get(self.chatter_index % candidates.len().max(1)) else {
+            return;
+        };
+        self.chatter_index = self.chatter_index.wrapping_add(5);
+        let text = CHATTER_LINES[self.chatter_index % CHATTER_LINES.len()];
+        let name = self.actors[id].name;
+        self.actors[id].set_bubble(text.to_string(), 6, false);
+        self.log(format!("{name}: {text}"));
     }
 
     pub fn handle_event(&mut self, event: AgentEvent, now: Instant) {
@@ -340,7 +550,9 @@ impl App {
             let chat = self.chat.take().expect("chat overlay is open");
             let message = chat.input.trim().to_string();
             if !message.is_empty() {
-                if chat.meeting {
+                if chat.broadcast {
+                    self.send_broadcast(message);
+                } else if chat.meeting {
                     self.send_meeting_message(message);
                 } else {
                     self.send_user(chat.target, message);
@@ -377,44 +589,23 @@ impl App {
         }
     }
 
-    pub fn talk_target(&self) -> Option<usize> {
-        let room = self.world.room_at(self.player)?;
-        let mut best: Option<(usize, i32)> = None;
-        for actor in &self.actors {
-            let reserved = self
-                .conversation
-                .is_some_and(|conv| conv.from == actor.id || conv.to == actor.id);
-            if actor.busy || reserved || self.world.room_at(actor.pos) != Some(room) {
-                continue;
-            }
-            let dx = i32::from((actor.pos.0 - self.player.0).abs());
-            let dy = i32::from((actor.pos.1 - self.player.1).abs());
-            let distance = dx + dy;
-            if best.is_none_or(|(_, current)| distance < current) {
-                best = Some((actor.id, distance));
-            }
-        }
-        best.map(|(id, _)| id)
+    pub fn task_target(&self) -> usize {
+        SECRETARY_ID
     }
 
     fn open_chat(&mut self) {
-        match self.talk_target() {
-            Some(target) => {
-                let room = self.world.room_at(self.player);
-                self.chat = Some(Chat {
-                    target,
-                    input: String::new(),
-                    meeting: false,
-                    room,
-                });
-            }
-            None => {
-                let room = self.world.room_at(self.player).unwrap_or("this area");
-                self.log(format!(
-                    "No available staff in the {room}. Walk into their office and press T."
-                ));
-            }
-        }
+        let room = self.world.room_at(self.player).unwrap_or("this area");
+        self.chat = Some(Chat {
+            target: SECRETARY_ID,
+            input: String::new(),
+            meeting: false,
+            broadcast: true,
+            room: Some(room),
+        });
+        self.log(
+            "You called a meeting. Type a task for everyone and press Enter.".to_string(),
+        );
+        self.summon_attendees();
     }
 
     fn handle_meeting(&mut self) {
@@ -428,6 +619,7 @@ impl App {
                 target,
                 input: String::new(),
                 meeting: true,
+                broadcast: false,
                 room: None,
             });
             return;
@@ -437,23 +629,32 @@ impl App {
     }
 
     fn call_meeting(&mut self, now: Instant) {
+        let Some(room) = self.world.room_at(self.player) else {
+            self.log("Stand inside a room to meet its staff.".to_string());
+            return;
+        };
         let mut nearby: Vec<(usize, i32)> = self
             .actors
             .iter()
-            .filter(|actor| !actor.busy)
+            .filter(|actor| {
+                !actor.busy
+                    && self.world.room_at(actor.pos) == Some(room)
+                    && !self.conversation.is_some_and(|conv| {
+                        conv.from == actor.id || conv.to == actor.id
+                    })
+            })
             .map(|actor| {
                 let dx = i32::from((actor.pos.0 - self.player.0).abs());
                 let dy = i32::from((actor.pos.1 - self.player.1).abs());
                 (actor.id, dx + dy)
             })
-            .filter(|(_, distance)| *distance <= 6)
             .collect();
         nearby.sort_by_key(|&(_, distance)| distance);
 
         if nearby.len() < 2 {
-            self.log(
-                "Stand within six tiles of two available agents to call a meeting.".to_string(),
-            );
+            self.log(format!(
+                "You need two available people in the {room} to call a meeting."
+            ));
             return;
         }
 
@@ -461,9 +662,44 @@ impl App {
         let (to, _) = nearby[1];
         self.start_conversation(now, from, to, "the owner's quick sync");
         self.log(format!(
-            "You called a meeting: {} and {} are talking about the owner's quick sync",
+            "You called a meeting in the {room}: {} and {} are talking about the owner's quick sync",
             self.actors[from].name, self.actors[to].name
         ));
+    }
+
+    fn summon_attendees(&mut self) {
+        let mut taken: HashSet<Pos> = self.actors.iter().map(|actor| actor.pos).collect();
+        let mut names = Vec::new();
+        for id in 0..RANDOM_STAFF_START {
+            let spot = self.free_meeting_spot(&taken);
+            taken.insert(spot);
+            let actor = &mut self.actors[id];
+            actor.go_to(&self.world, spot);
+            actor.set_bubble("To the meeting room".to_string(), 6, false);
+            names.push(actor.name);
+        }
+        self.log(format!(
+            "The owner called a meeting. Heading to the meeting room: {}",
+            names.join(", ")
+        ));
+    }
+
+    fn free_meeting_spot(&self, taken: &HashSet<Pos>) -> Pos {
+        let mut best: Option<(i32, Pos)> = None;
+        for y in 1..=4 {
+            for x in 33..=54 {
+                let pos = (x, y);
+                if !self.world.is_walkable(pos) || taken.contains(&pos) {
+                    continue;
+                }
+                let distance = (x - MEETING_TABLE.0).abs() as i32
+                    + (y - MEETING_TABLE.1).abs() as i32;
+                if best.is_none_or(|(current, _)| distance < current) {
+                    best = Some((distance, pos));
+                }
+            }
+        }
+        best.map(|(_, pos)| pos).unwrap_or(MEETING_TABLE)
     }
 
     fn send_meeting_message(&mut self, message: String) {
@@ -505,7 +741,150 @@ impl App {
         (!messages.is_empty()).then(|| messages.join("\n"))
     }
 
+    fn needs_approval(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        ["approval", "approve", "sign off", "permission"]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+    }
+
+    fn record_task(&mut self, id: usize, message: &str) -> bool {
+        if Self::needs_approval(message) {
+            self.actors[id].pending_approvals.push(message.to_string());
+            true
+        } else {
+            self.actors[id].todo.push(message.to_string());
+            false
+        }
+    }
+
+    fn approve_pending_directly(&mut self) {
+        let Some(id) = (0..RANDOM_STAFF_START)
+            .find(|&id| !self.actors[id].pending_approvals.is_empty())
+        else {
+            self.log("No tasks are waiting for your approval.".to_string());
+            return;
+        };
+        let name = self.actors[id].name;
+        let task = self.actors[id].pending_approvals.remove(0);
+        self.actors[id].todo.push(task.clone());
+        self.actors[id].set_bubble("Approved".to_string(), 6, false);
+        self.log(format!("You approved {}: {}", name, short(&task, 60)));
+    }
+
+    fn approve_pending_via_secretary(&mut self) {
+        let Some(id) = (0..RANDOM_STAFF_START)
+            .find(|&id| !self.actors[id].pending_approvals.is_empty())
+        else {
+            self.secretary_says("No tasks are waiting for your approval.".to_string());
+            return;
+        };
+        let name = self.actors[id].name;
+        let task = self.actors[id].pending_approvals.remove(0);
+        self.actors[id].todo.push(task.clone());
+        self.actors[id].set_bubble("Approved".to_string(), 6, false);
+        self.secretary_says(format!(
+            "Malfoid approved {} on your behalf: {}",
+            name,
+            short(&task, 56)
+        ));
+    }
+
+    fn office_update(&self) -> String {
+        let approvals: Vec<String> = self.actors[..RANDOM_STAFF_START]
+            .iter()
+            .flat_map(|actor| {
+                actor
+                    .pending_approvals
+                    .iter()
+                    .map(move |task| format!("{}: {}", actor.name, short(task, 28)))
+            })
+            .take(4)
+            .collect();
+        if !approvals.is_empty() {
+            return format!("Pending approvals: {}", approvals.join("; "));
+        }
+
+        let pending: Vec<String> = self.actors[..RANDOM_STAFF_START]
+            .iter()
+            .filter(|actor| !actor.todo.is_empty())
+            .take(6)
+            .map(|actor| {
+                format!(
+                    "{}: {}",
+                    actor.name,
+                    short(actor.todo.last().expect("todo exists"), 28)
+                )
+            })
+            .collect();
+        if pending.is_empty() {
+            "Everything is caught up in the office.".to_string()
+        } else {
+            format!("Here is the update: {}", pending.join("; "))
+        }
+    }
+
+    fn request_secretary_update(&mut self) {
+        let update = self.office_update();
+        self.dismiss_attendees();
+        self.secretary_says(update);
+    }
+
+    fn dismiss_attendees(&mut self) {
+        for id in 0..RANDOM_STAFF_START {
+            let desk = self.actors[id].desk;
+            let actor = &mut self.actors[id];
+            actor.go_to(&self.world, desk);
+            actor.bubble = None;
+        }
+        self.log("The meeting is over. Everyone heads back to their office.".to_string());
+    }
+
+    fn send_broadcast(&mut self, message: String) {
+        self.log(format!("You -> team: {}", short(&message, 72)));
+        self.dismiss_attendees();
+        let mut waiting = 0;
+        for id in 0..RANDOM_STAFF_START {
+            if self.record_task(id, &message) {
+                waiting += 1;
+            }
+            let text = if self.actors[id].pending_approvals.contains(&message) {
+                "Waiting for approval"
+            } else {
+                "Task received"
+            };
+            self.actors[id].set_bubble(text.to_string(), 8, false);
+        }
+        if waiting > 0 {
+            self.log(format!(
+                "{waiting} tasks need approval. Press Y or ask Malfoid to approve."
+            ));
+        }
+    }
+
     fn send_user(&mut self, target: usize, message: String) {
+        let name = self.actors[target].name;
+        self.log(format!("You -> {}: {}", name, short(&message, 72)));
+        let lower = message.to_ascii_lowercase();
+        if target == SECRETARY_ID && lower.trim_start().starts_with("approve") {
+            self.approve_pending_via_secretary();
+            return;
+        }
+        if target == SECRETARY_ID && lower.contains("update") {
+            self.request_secretary_update();
+            return;
+        }
+        if Self::needs_approval(&message) {
+            self.dismiss_attendees();
+            self.record_task(target, &message);
+            let name = self.actors[target].name;
+            self.log(format!(
+                "{name}'s task needs approval. Press Y or ask Malfoid to approve."
+            ));
+            self.actors[target].set_bubble("Waiting for approval".to_string(), 8, false);
+            return;
+        }
+
         let instruction = format!(
             "The owner asks you to: {message}\nAcknowledge briefly and say what you will do next."
         );
@@ -515,15 +894,15 @@ impl App {
             instruction,
             format!("office-chat:{}", self.actors[target].name),
         );
-        let name = self.actors[target].name;
         {
             let actor = &mut self.actors[target];
             actor.busy = true;
             actor.state = ActorState::Thinking;
             actor.set_bubble("thinking…".to_string(), 20, false);
+            actor.todo.push(message.clone());
         }
         spawn_ask(self.tx.clone(), self.cfg.clone(), req);
-        self.log(format!("You -> {}: {}", name, short(&message, 72)));
+        self.dismiss_attendees();
     }
 
     fn request_for(
@@ -603,6 +982,20 @@ impl App {
         self.log(format!("Secretary: {message}"));
     }
 
+    fn open_secretary_chat(&mut self) {
+        let room = self.world.room_at(self.player).unwrap_or("this area");
+        self.chat = Some(Chat {
+            target: SECRETARY_ID,
+            input: String::new(),
+            meeting: false,
+            broadcast: false,
+            room: Some(room),
+        });
+        self.log(
+            "Direct message to Malfoid. Type your message and press Enter.".to_string(),
+        );
+    }
+
     fn begin_report(&mut self) {
         let Some(conv) = self.conversation else {
             return;
@@ -620,7 +1013,7 @@ impl App {
             active.done_at = None;
         }
         self.log(format!(
-            "{} is coming to tell Mabel {} is finished",
+            "{} is coming to tell Malfoid {} is finished",
             self.actors[conv.from].name, conv.topic
         ));
     }
@@ -631,7 +1024,7 @@ impl App {
         };
         let reporter = conv.from;
         self.actors[reporter].stress = 0;
-        self.actors[reporter].set_bubble("Done — Mabel will tell you.".to_string(), 3, false);
+        self.actors[reporter].set_bubble("Done — Malfoid will tell you.".to_string(), 3, false);
         let reporter_desk = self.actors[reporter].desk;
         self.actors[reporter].go_to(&self.world, reporter_desk);
         let name = self.actors[reporter].name;
@@ -672,10 +1065,11 @@ mod tests {
     fn staff_covers_the_full_company_with_walkable_desks() {
         let staff = Actor::office_staff();
         let world = World::new();
-        assert_eq!(staff.len(), 16);
+        assert_eq!(staff.len(), 30);
         for name in [
             "Pixel", "Forge", "Relay", "Atlas", "North", "Prism", "Cipher", "Tally", "Probe",
-            "Mabel", "Harmony",
+            "Malfoid", "Harmony", "Manager", "Ghost", "Vault", "Scribe", "Echo", "Stack", "Muse",
+            "Signal", "Lex", "Nova", "Orbit", "Barista", "Greeter", "Sentry",
         ] {
             assert!(
                 staff.iter().any(|actor| actor.name == name),
@@ -695,6 +1089,175 @@ mod tests {
         assert!(app.info);
         app.handle_key(KeyEvent::from(KeyCode::Char('I')));
         assert!(!app.info);
+    }
+
+    #[test]
+    fn p_toggles_the_todo_overlay() {
+        let (mut app, _rx) = App::new(Config::default());
+        assert!(!app.todos);
+        app.handle_key(KeyEvent::from(KeyCode::Char('p')));
+        assert!(app.todos);
+        assert!(!app.info);
+        app.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        assert!(!app.todos);
+    }
+
+    #[tokio::test]
+    async fn assigned_tasks_are_added_to_todo_lists() {
+        let (mut app, _rx) = App::new(Config::default());
+        let before = app.actors[0].todo.len();
+        app.send_user(0, "draft the brief".to_string());
+        assert_eq!(app.actors[0].todo.len(), before + 1);
+        assert!(app.actors[0].todo.iter().any(|task| task == "draft the brief"));
+    }
+
+    #[test]
+    fn idle_actors_show_random_chatter_bubbles() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.schedule_chatter();
+        let chatter: Vec<&str> = app
+            .actors
+            .iter()
+            .filter_map(|actor| actor.bubble.as_ref().map(|bubble| bubble.text.as_str()))
+            .filter(|text| CHATTER_LINES.contains(text))
+            .collect();
+        assert_eq!(chatter.len(), 1, "expected one idle chatter bubble");
+        assert!(
+            app.log
+                .iter()
+                .any(|line| CHATTER_LINES.iter().any(|text| line.ends_with(*text)))
+        );
+    }
+
+    #[test]
+    fn approval_tasks_wait_before_entering_todos() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.send_broadcast("needs approval: publish the docs".to_string());
+        for id in 0..RANDOM_STAFF_START {
+            assert!(
+                app.actors[id]
+                    .pending_approvals
+                    .contains(&"needs approval: publish the docs".to_string()),
+                "{} is missing the approval task",
+                app.actors[id].name
+            );
+            assert!(!app.actors[id].todo.contains(&"needs approval: publish the docs".to_string()));
+        }
+        assert!(app.log.iter().any(|line| line.contains("tasks need approval")));
+    }
+
+    #[test]
+    fn y_approves_a_waiting_task_directly() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.send_broadcast("approval: publish the docs".to_string());
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+
+        assert!(app.actors[0].pending_approvals.is_empty());
+        assert!(app.actors[0].todo.contains(&"approval: publish the docs".to_string()));
+        assert!(app.log.iter().any(|line| line.contains("You approved Ada")));
+    }
+
+    #[test]
+    fn secretary_can_approve_a_waiting_task_via_direct_message() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.send_broadcast("approval: publish the docs".to_string());
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        app.chat.as_mut().expect("chat is open").input = "approve it".to_string();
+        app.handle_chat_key(KeyEvent::from(KeyCode::Enter));
+
+        assert!(app.actors[0].pending_approvals.is_empty());
+        assert!(app.actors[0].todo.contains(&"approval: publish the docs".to_string()));
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("Secretary: Malfoid approved Ada"))
+        );
+    }
+
+    #[test]
+    fn secretary_reports_pending_approvals() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.send_broadcast("approval: publish the docs".to_string());
+        app.handle_key(KeyEvent::from(KeyCode::Char('u')));
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("Secretary: Pending approvals:"))
+        );
+    }
+
+    #[test]
+    fn u_asks_the_secretary_for_progress() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.handle_key(KeyEvent::from(KeyCode::Char('u')));
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("Secretary: Here is the update:"))
+        );
+        assert!(
+            app.actors[SECRETARY_ID]
+                .bubble
+                .as_ref()
+                .is_some_and(|bubble| bubble.text.contains("Here is the update"))
+        );
+    }
+
+    #[test]
+    fn secretary_reports_an_update_when_asked() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.send_user(SECRETARY_ID, "give me the update".to_string());
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("Secretary: Here is the update:"))
+        );
+        assert!(app.log.iter().any(|line| line.contains("heads back to their office")));
+    }
+
+    #[test]
+    fn entering_a_message_sends_everyone_back_to_their_offices() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.player = (9, 20);
+        app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        app.chat.as_mut().expect("chat is open").input = "send the update".to_string();
+        app.handle_chat_key(KeyEvent::from(KeyCode::Enter));
+
+        for id in 0..RANDOM_STAFF_START {
+            let destination = *app.actors[id].path.back().unwrap_or(&app.actors[id].pos);
+            assert_eq!(destination, app.actors[id].desk, "{} did not return", app.actors[id].name);
+        }
+    }
+
+    #[test]
+    fn pressing_t_summons_all_core_staff_except_random_late_staff() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.player = (9, 20);
+        app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+
+        let mut destinations = HashSet::new();
+        for id in 0..RANDOM_STAFF_START {
+            assert!(
+                app.actors[id].state == ActorState::Walking || app.actors[id].pos.0 >= 33,
+                "{} did not head to the meeting room",
+                app.actors[id].name
+            );
+            let destination = *app.actors[id]
+                .path
+                .back()
+                .unwrap_or(&app.actors[id].pos);
+            assert_eq!(app.world.room_at(destination), Some("meeting room"));
+            destinations.insert(destination);
+        }
+        assert_eq!(destinations.len(), RANDOM_STAFF_START);
+        for id in RANDOM_STAFF_START..app.actors.len() {
+            assert!(
+                app.actors[id].path.is_empty(),
+                "{} is random staff and should stay put",
+                app.actors[id].name
+            );
+        }
+        assert!(app.log.iter().any(|line| line.contains("owner called a meeting")));
     }
 
     #[test]
@@ -729,30 +1292,48 @@ mod tests {
         assert!(
             app.log
                 .iter()
-                .any(|line| line.contains("You entered the UI/UX studio"))
+                .any(|line| line.contains("You entered the engineering"))
         );
     }
 
     #[test]
-    fn t_targets_staff_in_the_current_office() {
+    fn t_calls_the_team_and_opens_a_broadcast_chat() {
         let (mut app, _rx) = App::new(Config::default());
-        app.player = (32, 7);
+        app.player = (56, 9);
         app.open_chat();
-        assert!(app.chat.is_none());
-        assert!(app.log.iter().any(|line| line.contains("hallway")));
-
-        app.player = (55, 9);
-        app.open_chat();
-        assert_eq!(app.chat.as_ref().map(|chat| chat.target), Some(3));
-        assert_eq!(
-            app.chat.as_ref().and_then(|chat| chat.room),
-            Some("documentation")
+        let chat = app.chat.as_ref().expect("chat is open");
+        assert_eq!(chat.target, SECRETARY_ID);
+        assert!(chat.broadcast);
+        assert_eq!(chat.room, Some("QA test"));
+        for id in [0, 1, MANAGER_ID, SECRETARY_ID] {
+            assert!(!app.actors[id].path.is_empty(), "{} stayed put", app.actors[id].name);
+        }
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("You called a meeting. Type a task"))
         );
+    }
 
-        app.chat = None;
-        app.player = (25, 12);
-        app.open_chat();
-        assert_eq!(app.chat.as_ref().map(|chat| chat.target), Some(8));
+    #[tokio::test]
+    async fn t_task_is_given_to_every_core_actor() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        app.chat.as_mut().expect("chat is open").input = "ship the release".to_string();
+        app.handle_chat_key(KeyEvent::from(KeyCode::Enter));
+
+        for id in 0..RANDOM_STAFF_START {
+            assert!(
+                app.actors[id].todo.iter().any(|task| task == "ship the release"),
+                "{} did not get the task",
+                app.actors[id].name
+            );
+            assert_eq!(app.actors[id].desk, *app.actors[id].path.back().unwrap_or(&app.actors[id].pos));
+        }
+        for id in RANDOM_STAFF_START..app.actors.len() {
+            assert!(app.actors[id].todo.len() == 1);
+        }
+        assert!(app.log.iter().any(|line| line.contains("You -> team: ship the release")));
     }
 
     #[test]
@@ -781,7 +1362,7 @@ mod tests {
         assert!(
             app.log
                 .iter()
-                .any(|line| line.contains("is coming to tell Mabel"))
+                .any(|line| line.contains("is coming to tell Malfoid"))
         );
 
         app.actors[conv.from].pos = app.actors[SECRETARY_ID].pos;
@@ -791,7 +1372,7 @@ mod tests {
         assert!(
             app.log
                 .iter()
-                .any(|line| line.contains("Secretary: Ada says the onboarding spec is finished"))
+                .any(|line| line.contains("Secretary: Manager says the sprint backlog is finished"))
         );
     }
 
@@ -805,9 +1386,10 @@ mod tests {
         app.schedule_auto(Instant::now());
         let conv = app.conversation.expect("conversation was scheduled");
         assert_eq!(conv.stage, ConvStage::Walking);
+        assert_eq!(conv.from, MANAGER_ID);
         assert_eq!(
             app.world.room_at(app.actors[conv.from].pos),
-            Some("research lab")
+            Some("hallway")
         );
         assert_eq!(
             app.world.room_at(app.actors[conv.to].pos),
@@ -838,7 +1420,7 @@ mod tests {
     fn owner_starts_in_the_owner_office_with_a_secretary() {
         let (app, _rx) = App::new(Config::default());
         assert_eq!(app.world.room_at(app.player), Some("owner office"));
-        assert_eq!(app.actors[SECRETARY_ID].name, "Mabel");
+        assert_eq!(app.actors[SECRETARY_ID].name, "Malfoid");
         assert_eq!(app.actors[SECRETARY_ID].role, "Secretary");
         assert_eq!(
             app.world.room_at(app.actors[SECRETARY_ID].pos),
@@ -847,16 +1429,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_can_still_assign_tasks_directly() {
+    async fn owner_assigns_tasks_to_the_secretary_with_t() {
         let (mut app, _rx) = App::new(Config::default());
-        app.player = (8, 4);
+        app.player = (9, 20);
         app.open_chat();
-        assert_eq!(app.chat.as_ref().map(|chat| chat.target), Some(0));
-        app.send_user(0, "draft the brief".to_string());
+        assert_eq!(app.chat.as_ref().map(|chat| chat.target), Some(SECRETARY_ID));
+        app.send_user(SECRETARY_ID, "draft the brief".to_string());
         assert!(
             app.log
                 .iter()
-                .any(|line| line.contains("You -> Ada: draft the brief"))
+                .any(|line| line.contains("You -> Malfoid: draft the brief"))
         );
     }
 
@@ -984,7 +1566,7 @@ mod tests {
             ..Config::default()
         };
         let (mut app, _rx) = App::new(cfg);
-        app.player = (32, 7);
+        app.player = (22, 7);
 
         app.handle_key(KeyEvent::from(KeyCode::Char('e')));
 
@@ -993,7 +1575,7 @@ mod tests {
         assert!(
             app.log
                 .iter()
-                .any(|line| line.contains("Stand within six tiles"))
+                .any(|line| line.contains("You need two available people"))
         );
     }
 
@@ -1011,5 +1593,145 @@ mod tests {
         assert!(!app.actors[conv.from].path.is_empty());
         assert!(app.actors[conv.to].busy);
         assert!(app.log.iter().any(|line| line.contains("walking to")));
+    }
+
+    #[test]
+    fn space_opens_a_direct_message_to_the_secretary() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.player = (10, 3);
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        let chat = app.chat.as_ref().expect("chat is open");
+        assert_eq!(chat.target, SECRETARY_ID);
+        assert!(!chat.meeting);
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("Direct message to Malfoid"))
+        );
+    }
+
+    #[tokio::test]
+    async fn space_message_reaches_the_secretary() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        app.chat.as_mut().expect("chat is open").input = "check the meeting room".to_string();
+        app.handle_chat_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("You -> Malfoid: check the meeting room"))
+        );
+    }
+
+    #[test]
+    fn coffee_break_starts_near_a_station() {
+        let (mut app, _rx) = App::new(Config::default());
+        let now = Instant::now();
+        app.actors[MANAGER_ID].pos = (45, 20);
+        app.actors[MANAGER_ID].coffee_until = Some(now + Duration::from_secs(20));
+        app.tick(now);
+        assert_eq!(app.actors[MANAGER_ID].state, ActorState::Drinking);
+        assert!(
+            app.actors[MANAGER_ID]
+                .bubble
+                .as_ref()
+                .is_some_and(|b| b.text.contains("Coffee"))
+        );
+    }
+
+    #[test]
+    fn secretary_supervises_by_walking_around() {
+        let (mut app, _rx) = App::new(Config::default());
+        let now = Instant::now();
+        app.schedule_roam(now);
+        assert!(!app.actors[SECRETARY_ID].path.is_empty());
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("supervising"))
+        );
+    }
+
+    #[test]
+    fn office_manager_initiates_every_scheduled_conversation() {
+        let (mut app, _rx) = App::new(Config::default());
+        for _ in 0..SCENARIOS.len() {
+            app.schedule_auto(Instant::now());
+            let conv = app.conversation.expect("conversation was scheduled");
+            assert_eq!(conv.from, MANAGER_ID);
+            assert_ne!(conv.to, MANAGER_ID);
+            app.finish_conversation(Instant::now());
+        }
+    }
+
+    #[test]
+    fn staff_take_turns_visiting_the_cafeteria() {
+        let (mut app, _rx) = App::new(Config::default());
+        let now = Instant::now();
+        app.schedule_cafeteria(now);
+        let travelers: Vec<usize> = app
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, actor)| actor.cafeteria_until.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(travelers.len(), 1);
+        let id = travelers[0];
+        assert_ne!(id, MANAGER_ID);
+        assert_ne!(id, SECRETARY_ID);
+        assert!(!app.actors[id].path.is_empty());
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("is heading to the cafeteria"))
+        );
+
+        app.actors[id].pos = COFFEE_STATIONS[0];
+        app.actors[id].path.clear();
+        let later = now + CAFETERIA_VISIT + Duration::from_secs(1);
+        app.tick(later);
+        assert!(app.actors[id].cafeteria_until.is_none());
+        assert!(
+            app.log
+                .iter()
+                .any(|line| line.contains("is heading back to their desk"))
+        );
+    }
+
+    #[test]
+    fn e_only_meets_people_in_the_current_room() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.player = (59, 2);
+        app.actors[1].pos = (59, 4);
+        app.actors[2].pos = (60, 3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+
+        let conv = app.conversation.expect("meeting started");
+        for id in [conv.from, conv.to] {
+            assert_eq!(app.world.room_at(app.actors[id].pos), Some("owner office"));
+        }
+        assert!(app.actors[0].path.is_empty());
+        assert_eq!(app.world.room_at(app.actors[0].pos), Some("research lab"));
+        assert!(app.log.iter().any(|line| line.contains("meeting in the owner office")));
+    }
+
+    #[test]
+    fn meeting_room_starts_empty_with_only_furniture() {
+        let (app, _rx) = App::new(Config::default());
+        let occupants: Vec<&Actor> = app
+            .actors
+            .iter()
+            .filter(|actor| app.world.room_at(actor.pos) == Some("meeting room"))
+            .collect();
+        assert!(occupants.is_empty(), "meeting room has staff at startup");
+        assert_eq!(app.world.symbol_at(MEETING_TABLE).0, '▤');
+    }
+
+    #[test]
+    fn manager_has_a_desk_in_the_hallway() {
+        let (app, _rx) = App::new(Config::default());
+        assert_eq!(app.actors[MANAGER_ID].role, "Office Manager");
+        assert_eq!(app.world.room_at(app.actors[MANAGER_ID].desk), Some("hallway"));
     }
 }

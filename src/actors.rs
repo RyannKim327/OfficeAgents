@@ -15,6 +15,7 @@ pub enum ActorState {
     Walking,
     Talking,
     Thinking,
+    Drinking,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,31 @@ pub struct Actor {
     pub move_ticks: u8,
     pub last_line: String,
     pub stress: u8,
+    pub coffee_until: Option<Instant>,
+    pub roam_until: Option<Instant>,
+    pub cafeteria_until: Option<Instant>,
+    pub todo: Vec<String>,
+    pub pending_approvals: Vec<String>,
+}
+
+fn default_task(role: &str) -> &'static str {
+    match role {
+        "Researcher" => "draft the research brief",
+        "Programmer" | "Engineer" | "Backend Engineer" => "close the next code ticket",
+        "Designer" | "UX Designer" | "UI Designer" => "update the design system",
+        "Writer" | "Technical Writer" => "polish the release notes",
+        "QA" | "QA Analyst" | "Test Engineer" | "QA Automation" => "run the regression suite",
+        "DevOps Engineer" => "check the build pipeline",
+        "Office Manager" | "Product Specialist" => "review the team status",
+        "Data Analyst" => "refresh the metrics report",
+        "Security Engineer" | "Pentester" | "Security Analyst" => "review the threat model",
+        "Secretary" => "prepare the owner's updates",
+        "Lab Technician" | "Cafeteria Staff" | "Receptionist" | "People Ops"
+        | "Meeting Coordinator" | "Meeting Assistant" | "Executive Assistant" => {
+            "handle today's requests"
+        }
+        _ => "finish assigned work",
+    }
 }
 
 impl Actor {
@@ -54,6 +80,8 @@ impl Actor {
             '🤔'
         } else if self.state == ActorState::Talking {
             '🗣'
+        } else if self.state == ActorState::Drinking {
+            '☕'
         } else {
             self.glyph
         }
@@ -67,7 +95,7 @@ impl Actor {
                 "Researcher",
                 Color::Cyan,
                 "office-researcher",
-                (8, 3),
+                (9, 21),
             ),
             Self::new(
                 1,
@@ -75,7 +103,7 @@ impl Actor {
                 "Programmer",
                 Color::Green,
                 "office-programmer",
-                (8, 21),
+                (8, 9),
             ),
             Self::new(
                 2,
@@ -83,7 +111,7 @@ impl Actor {
                 "Designer",
                 Color::Magenta,
                 "office-designer",
-                (5, 9),
+                (7, 13),
             ),
             Self::new(
                 3,
@@ -91,9 +119,9 @@ impl Actor {
                 "Writer",
                 Color::Yellow,
                 "office-writer",
-                (56, 9),
+                (54, 13),
             ),
-            Self::new(4, "Scout", "QA", Color::LightRed, "office-qa", (48, 21)),
+            Self::new(4, "Scout", "QA", Color::LightRed, "office-qa", (48, 10)),
             Self::new(
                 5,
                 "Pixel",
@@ -108,7 +136,7 @@ impl Actor {
                 "Backend Engineer",
                 Color::Rgb(120, 220, 120),
                 "office-staff",
-                (12, 21),
+                (12, 9),
             ),
             Self::new(
                 7,
@@ -116,23 +144,23 @@ impl Actor {
                 "DevOps Engineer",
                 Color::Rgb(100, 200, 255),
                 "office-staff",
-                (50, 9),
+                (52, 10),
             ),
             Self::new(
                 8,
                 "Atlas",
-                "Engineering Manager",
+                "Engineer",
                 Color::Rgb(160, 140, 255),
                 "office-staff",
-                (25, 11),
+                (14, 9),
             ),
             Self::new(
                 9,
                 "North",
-                "Product Manager",
+                "Product Specialist",
                 Color::Rgb(255, 200, 100),
                 "office-staff",
-                (56, 13),
+                (58, 12),
             ),
             Self::new(
                 10,
@@ -140,7 +168,7 @@ impl Actor {
                 "Data Analyst",
                 Color::Rgb(120, 200, 200),
                 "office-staff",
-                (12, 3),
+                (20, 3),
             ),
             Self::new(
                 11,
@@ -148,7 +176,7 @@ impl Actor {
                 "Security Engineer",
                 Color::Rgb(255, 120, 90),
                 "office-staff",
-                (35, 11),
+                (26, 3),
             ),
             Self::new(
                 12,
@@ -156,7 +184,7 @@ impl Actor {
                 "Test Engineer",
                 Color::Rgb(255, 160, 220),
                 "office-staff",
-                (54, 21),
+                (56, 10),
             ),
             Self::new(
                 13,
@@ -164,11 +192,11 @@ impl Actor {
                 "QA Automation",
                 Color::Rgb(200, 200, 200),
                 "office-staff",
-                (39, 14),
+                (60, 10),
             ),
             Self::new(
                 14,
-                "Mabel",
+                "Malfoid",
                 "Secretary",
                 Color::Rgb(150, 230, 180),
                 "office-staff",
@@ -180,7 +208,119 @@ impl Actor {
                 "People Ops",
                 Color::Rgb(255, 180, 140),
                 "office-staff",
-                (29, 14),
+                (59, 20),
+            ),
+            Self::new(
+                16,
+                "Manager",
+                "Office Manager",
+                Color::Rgb(255, 255, 140),
+                "office-staff",
+                (32, 12),
+            ),
+            Self::new(
+                17,
+                "Ghost",
+                "Pentester",
+                Color::Rgb(180, 180, 210),
+                "office-staff",
+                (6, 3),
+            ),
+            Self::new(
+                18,
+                "Vault",
+                "Security Analyst",
+                Color::Rgb(140, 200, 140),
+                "office-staff",
+                (30, 3),
+            ),
+            Self::new(
+                19,
+                "Scribe",
+                "Meeting Coordinator",
+                Color::Rgb(210, 180, 255),
+                "office-staff",
+                (54, 21),
+            ),
+            Self::new(
+                20,
+                "Echo",
+                "Meeting Assistant",
+                Color::Rgb(180, 220, 255),
+                "office-staff",
+                (28, 2),
+            ),
+            Self::new(
+                21,
+                "Stack",
+                "Engineer",
+                Color::Rgb(120, 240, 180),
+                "office-staff",
+                (16, 9),
+            ),
+            Self::new(
+                22,
+                "Muse",
+                "UI Designer",
+                Color::Rgb(255, 140, 200),
+                "office-staff",
+                (14, 13),
+            ),
+            Self::new(
+                23,
+                "Signal",
+                "QA Analyst",
+                Color::Rgb(255, 180, 100),
+                "office-staff",
+                (58, 10),
+            ),
+            Self::new(
+                24,
+                "Lex",
+                "Technical Writer",
+                Color::Rgb(220, 220, 120),
+                "office-staff",
+                (60, 13),
+            ),
+            Self::new(
+                25,
+                "Nova",
+                "Researcher",
+                Color::Rgb(120, 200, 240),
+                "office-staff",
+                (16, 21),
+            ),
+            Self::new(
+                26,
+                "Orbit",
+                "Lab Technician",
+                Color::Rgb(200, 160, 255),
+                "office-staff",
+                (5, 21),
+            ),
+            Self::new(
+                27,
+                "Barista",
+                "Cafeteria Staff",
+                Color::Rgb(255, 200, 160),
+                "office-staff",
+                (40, 21),
+            ),
+            Self::new(
+                28,
+                "Greeter",
+                "Receptionist",
+                Color::Rgb(255, 230, 180),
+                "office-staff",
+                (49, 21),
+            ),
+            Self::new(
+                29,
+                "Sentry",
+                "Executive Assistant",
+                Color::Rgb(200, 255, 200),
+                "office-staff",
+                (61, 3),
             ),
         ]
     }
@@ -211,6 +351,11 @@ impl Actor {
             move_ticks: 0,
             last_line: String::new(),
             stress: 0,
+            coffee_until: None,
+            roam_until: None,
+            cafeteria_until: None,
+            todo: vec![format!("{}", default_task(role))],
+            pending_approvals: Vec::new(),
         }
     }
 
@@ -221,6 +366,7 @@ impl Actor {
             ActorState::Walking => "walking",
             ActorState::Talking => "talking",
             ActorState::Thinking => "thinking",
+            ActorState::Drinking => "drinking coffee",
         }
     }
 
@@ -265,6 +411,16 @@ impl Actor {
         if expired {
             self.bubble = None;
             if self.state == ActorState::Talking {
+                self.state = if self.path.is_empty() {
+                    ActorState::Idle
+                } else {
+                    ActorState::Walking
+                };
+            }
+        }
+        if self.coffee_until.is_some_and(|until| now >= until) {
+            self.coffee_until = None;
+            if self.state == ActorState::Drinking {
                 self.state = if self.path.is_empty() {
                     ActorState::Idle
                 } else {

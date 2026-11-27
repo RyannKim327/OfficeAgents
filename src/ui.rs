@@ -99,6 +99,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.info {
         draw_info(frame, area, app, log_width);
     }
+    if app.todos {
+        draw_todos(frame, area, app, log_width);
+    }
     if app.help {
         draw_help(frame, area);
     }
@@ -135,7 +138,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         " Enter: send   Esc: cancel   Backspace: delete ".to_string()
     } else {
         format!(
-            " WASD move · T task · E meeting · I info · ? help · Q quit | {} ",
+            " WASD move · T task · E meeting · Y approve · U update · P todos · Space DM · I info · ? help | {} ",
             if app.conversation.is_some() {
                 "meeting"
             } else {
@@ -220,7 +223,7 @@ fn draw_map(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let talk_target = app.talk_target();
+    let talk_target = Some(app.task_target());
     for actor in &app.actors {
         if let Some((x, y)) = screen_pos(actor.pos, area) {
             let mut style = Style::default()
@@ -313,6 +316,26 @@ fn draw_map(frame: &mut Frame, area: Rect, app: &App) {
             );
         frame.render_widget(widget, rect);
     }
+
+    draw_shortcut_bar(frame, area);
+}
+
+fn draw_shortcut_bar(frame: &mut Frame, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let rect = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+    let text = " WASD·T task·E meet·Y appr·U upd·P todo·Space msg·I info·? help·Q ";
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        rect,
+    );
 }
 
 fn activity_width(available: u16) -> u16 {
@@ -339,6 +362,7 @@ fn short_role(role: &str) -> &str {
         "Security Engineer" => "sec",
         "Test Engineer" => "test",
         "QA Automation" => "auto",
+        "Engineer" => "eng",
         "Customer Support" => "sup",
         "People Ops" => "ppl",
         _ => role,
@@ -351,10 +375,13 @@ fn short_room(room: &str) -> &str {
         "meeting room" => "mtg",
         "research lab" => "lab",
         "owner office" => "own",
-        "UI/UX studio" => "ui",
-        "documentation" => "doc",
         "engineering" => "eng",
-        "QA & testing" => "qa",
+        "UI/UX studio" => "ui",
+        "QA test" => "qa",
+        "documentation" => "doc",
+        "reception + research" => "r&d",
+        "cafeteria" => "cafe",
+        "pentest lab" => "pent",
         "hallway" => "hall",
         _ => room,
     }
@@ -533,6 +560,57 @@ fn draw_info(frame: &mut Frame, area: Rect, app: &App, reserved: u16) {
     draw_footer(frame, chunks[2], app);
 }
 
+fn draw_todos(frame: &mut Frame, area: Rect, app: &App, reserved: u16) {
+    let available = area.width.saturating_sub(reserved);
+    let width = popup_width(available, 34, 62);
+    let height = area.height.saturating_sub(2);
+    if width == 0 || height == 0 {
+        return;
+    }
+
+    let rect = Rect::new(
+        area.x + available.saturating_sub(width),
+        area.y + 1,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+    let room = app.world.room_at(app.player).unwrap_or("this area");
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(format!(" Todo lists — {room} "))
+        .border_style(Style::default().fg(Color::Gray));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let items: Vec<ListItem> = app
+        .actors
+        .iter()
+        .filter(|actor| app.world.room_at(actor.pos) == Some(room))
+        .flat_map(|actor| {
+            let header = ListItem::new(Line::from(Span::styled(
+                format!("{} ({})", actor.name, actor.role),
+                Style::default()
+                    .fg(actor.color)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            let mut rows = vec![header];
+            for task in &actor.pending_approvals {
+                rows.push(ListItem::new(Line::from(format!("  ? {task} [approval]"))));
+            }
+            if actor.todo.is_empty() && actor.pending_approvals.is_empty() {
+                rows.push(ListItem::new("  • nothing queued"));
+            } else {
+                for task in &actor.todo {
+                    rows.push(ListItem::new(Line::from(format!("  • {task}"))));
+                }
+            }
+            rows
+        })
+        .collect();
+    frame.render_widget(List::new(items), inner);
+}
+
 fn roster_item(actor: &Actor, app: &App) -> ListItem<'static> {
     let state_style = match actor.state {
         ActorState::Idle => Style::default().fg(Color::DarkGray),
@@ -546,6 +624,7 @@ fn roster_item(actor: &Actor, app: &App) -> ListItem<'static> {
         ActorState::Thinking => Style::default()
             .fg(Color::Gray)
             .add_modifier(Modifier::REVERSED),
+        ActorState::Drinking => Style::default().fg(Color::LightYellow),
     };
     let name_style = Style::default()
         .fg(actor.color)
@@ -630,22 +709,26 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let body = vec![
         Line::from("You are the owner. Walk into an office and give its staff a task."),
         Line::from("WASD / arrows  Move around the office"),
-        Line::from("T             Give the nearest free person in this office a task"),
-        Line::from("E             Call a meeting, or speak into one in progress"),
+        Line::from("T             Call the team and give everyone the typed task"),
+        Line::from("E             Meet two people in your current room, or join a meeting"),
         Line::from("I             Toggle staff roster with each actor's current location"),
+        Line::from("U             Ask Malfoid for a progress update"),
+        Line::from("Y             Approve the oldest waiting task directly"),
+        Line::from("P             Show todo lists for the staff in your current room"),
+        Line::from("Space         Direct message Malfoid ('approve' approves a waiting task)"),
         Line::from("Enter         Send your message"),
         Line::from("Esc           Cancel input or close this help"),
         Line::from("Q             Leave the office"),
         Line::from(""),
-        Line::from(
-            "Reception and meetings sit in the center; offices wrap the hallway like a cube.",
-        ),
+        Line::from("Pentest sits where the cafeteria was; cafeteria now shares reception."),
+        Line::from("Staff take turns visiting the cafeteria; the manager walks between rooms."),
+        Line::from("E meets only people in your room; T calls the team to assign one task to all."),
         Line::from("You are 👤. People use human emojis: 🏃 walking, 🤔 thinking, 😰 stressed."),
         Line::from("☕ and 💻 occupy two cells."),
         Line::from("Activity staff lines read name: role|room; logs scroll at the bottom."),
         Line::from("The Activity panel on the right shows what you and the agents do."),
-        Line::from("Mabel the secretary brings you updates; T assigns tasks directly."),
-        Line::from("Agents walk to coworkers and hand off work on their own."),
+        Line::from("Malfoid the secretary brings you updates; T assigns tasks directly."),
+        Line::from("The office manager walks to coworkers and asks for updates."),
         Line::from("Your meeting messages reach the next speaker in turn."),
         Line::from("Replies come from opencode using your terminal credentials."),
     ];
@@ -778,6 +861,43 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_bar_is_visible_at_the_bottom() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        let (app, _rx) = App::new(Config::default());
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let y = buffer.area.height - 1;
+        let bottom: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        assert!(bottom.contains("WASD"), "bottom row: {bottom}");
+        assert!(bottom.contains("Y appr"), "bottom row: {bottom}");
+        assert!(bottom.contains("P todo"), "bottom row: {bottom}");
+    }
+
+    #[test]
+    fn todo_overlay_shows_the_current_rooms_tasks() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        let (mut app, _rx) = App::new(Config::default());
+        app.todos = true;
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        assert!(text.contains("Todo lists"), "overlay missing title");
+        assert!(
+            text.contains("prepare the owner's updates"),
+            "overlay missing secretary todo"
+        );
+    }
+
+    #[test]
     fn activity_panel_lists_actor_locations() {
         let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         let (app, _rx) = App::new(Config::default());
@@ -792,7 +912,7 @@ mod tests {
             })
             .collect();
         assert!(rows.iter().any(|row| row.contains("Ada:rsch|lab")));
-        assert!(rows.iter().any(|row| row.contains("Atl:mgr|rcpt")));
+        assert!(rows.iter().any(|row| row.contains("Atl:eng|eng")));
     }
 
     #[test]
@@ -926,3 +1046,4 @@ mod tests {
         }
     }
 }
+
