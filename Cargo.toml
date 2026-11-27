@@ -1,0 +1,12 @@
+[package]
+name = "OfficeAgents"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+futures-util = "0.3.34"
+ratatui = "0.30.2"
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["process", "macros", "rt-multi-thread", "sync", "time", "io-util"] }
+unicode-width = "0.2.3"
