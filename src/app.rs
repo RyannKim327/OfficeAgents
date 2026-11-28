@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 const SECRETARY_ID: usize = 14;
 const MANAGER_ID: usize = 16;
+const TEAM_TASK_EXECUTOR: usize = 1;
 const COFFEE_INTERVAL: Duration = Duration::from_secs(45);
 const ROAM_INTERVAL: Duration = Duration::from_secs(12);
 const CAFETERIA_INTERVAL: Duration = Duration::from_secs(18);
@@ -89,6 +90,7 @@ pub struct App {
     pub next_auto: Instant,
     pub conversation: Option<Conversation>,
     meeting_messages: Vec<String>,
+    task_queue: VecDeque<(usize, String)>,
     tx: mpsc::UnboundedSender<AgentEvent>,
     auto_index: usize,
     next_coffee: Instant,
@@ -116,6 +118,7 @@ impl App {
                 .to_string(),
         );
         log.push_front("Agents use your existing opencode credentials.".to_string());
+        log.push_front(format!("Working folder: {}", cfg.workdir.display()));
         log.push_front(
             "Malfoid, your secretary, brings you updates from the staff. Stand near your computer and press Space to call Malfoid."
                 .to_string(),
@@ -137,6 +140,7 @@ impl App {
                 next_auto: Instant::now() + Duration::from_secs(10),
                 conversation: None,
                 meeting_messages: Vec::new(),
+                task_queue: VecDeque::new(),
                 tx,
                 auto_index: 0,
                 next_coffee: Instant::now() + COFFEE_INTERVAL,
@@ -435,12 +439,20 @@ impl App {
                 }
 
                 match kind {
-                    AskKind::User(_) => {
+                    AskKind::Task { task, .. } => {
                         if let Some(actor) = self.actors.get_mut(actor_id) {
                             actor.busy = false;
+                            if let Some(pos) = actor.todo.iter().position(|item| item == &task) {
+                                actor.todo.remove(pos);
+                            }
                         }
                         let name = self.actors[actor_id].name;
-                        self.secretary_says(format!("{name} says: {}", short(&text, 64)));
+                        self.log(format!(
+                            "{name} finished in {}: {}",
+                            self.cfg.workdir.display(),
+                            short(&text, 110)
+                        ));
+                        self.start_next_queued(actor_id);
                     }
                     AskKind::AutoStart { from, to } => {
                         self.log(format!(
@@ -516,8 +528,18 @@ impl App {
                     self.actors[actor_id].name,
                     short(&error, 90)
                 ));
-                if matches!(kind, AskKind::AutoStart { .. } | AskKind::AutoReply { .. }) {
+                if let AskKind::Task { task, .. } = &kind {
+                    self.log(format!(
+                        "{} could not finish: {}",
+                        self.actors[actor_id].name,
+                        short(task, 70)
+                    ));
+                }
+                if matches!(&kind, AskKind::AutoStart { .. } | AskKind::AutoReply { .. }) {
                     self.finish_conversation(now);
+                }
+                if let AskKind::Task { actor_id, .. } = kind {
+                    self.start_next_queued(actor_id);
                 }
             }
         }
@@ -770,6 +792,7 @@ impl App {
         self.actors[id].todo.push(task.clone());
         self.actors[id].set_bubble("Approved".to_string(), 6, false);
         self.log(format!("You approved {}: {}", name, short(&task, 60)));
+        self.start_task(id, task);
     }
 
     fn approve_pending_via_secretary(&mut self) {
@@ -788,6 +811,7 @@ impl App {
             name,
             short(&task, 56)
         ));
+        self.start_task(id, task);
     }
 
     fn office_update(&self) -> String {
@@ -859,6 +883,8 @@ impl App {
             self.log(format!(
                 "{waiting} tasks need approval. Press Y or ask Malfoid to approve."
             ));
+        } else {
+            self.start_task(TEAM_TASK_EXECUTOR, message);
         }
     }
 
@@ -885,24 +911,50 @@ impl App {
             return;
         }
 
-        let instruction = format!(
-            "The owner asks you to: {message}\nAcknowledge briefly and say what you will do next."
-        );
+        self.actors[target].todo.push(message.clone());
+        self.dismiss_attendees();
+        self.start_task(target, message);
+    }
+
+    fn start_task(&mut self, id: usize, message: String) {
+        let name = self.actors[id].name;
+        if self.actors[id].busy {
+            self.task_queue.push_back((id, message));
+            self.log(format!("{name} is busy; the task is queued."));
+            return;
+        }
         let req = self.request_for(
-            AskKind::User(target),
-            target,
-            instruction,
-            format!("office-chat:{}", self.actors[target].name),
+            AskKind::Task {
+                actor_id: id,
+                task: message.clone(),
+            },
+            id,
+            message.clone(),
+            format!("office-task:{name}"),
         );
         {
-            let actor = &mut self.actors[target];
+            let actor = &mut self.actors[id];
             actor.busy = true;
             actor.state = ActorState::Thinking;
-            actor.set_bubble("thinking…".to_string(), 20, false);
-            actor.todo.push(message.clone());
+            actor.set_bubble("on it…".to_string(), 20, false);
         }
         spawn_ask(self.tx.clone(), self.cfg.clone(), req);
-        self.dismiss_attendees();
+        self.log(format!(
+            "{name} is working in {}: {}",
+            self.cfg.workdir.display(),
+            short(&message, 80)
+        ));
+    }
+
+    fn start_next_queued(&mut self, id: usize) {
+        let Some(pos) = self.task_queue.iter().position(|(owner, _)| *owner == id) else {
+            return;
+        };
+        let (_, task) = self
+            .task_queue
+            .remove(pos)
+            .expect("queued task position is valid");
+        self.start_task(id, task);
     }
 
     fn request_for(
@@ -1111,6 +1163,92 @@ mod tests {
         assert!(app.actors[0].todo.iter().any(|task| task == "draft the brief"));
     }
 
+    #[tokio::test]
+    async fn team_task_is_executed_by_one_agent_in_the_project_folder() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.send_broadcast("add license.md".to_string());
+
+        assert!(app.actors[TEAM_TASK_EXECUTOR].busy);
+        assert!(app.log.iter().any(|line| {
+            line.contains("Byte is working in") && line.contains("add license.md")
+        }));
+        assert_eq!(
+            app.actors[TEAM_TASK_EXECUTOR]
+                .todo
+                .iter()
+                .filter(|task| task.as_str() == "add license.md")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn task_reply_clears_the_todo_and_reports_the_work() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.actors[1].todo.push("add license.md".to_string());
+        app.handle_event(
+            AgentEvent::Reply {
+                actor_id: 1,
+                kind: AskKind::Task {
+                    actor_id: 1,
+                    task: "add license.md".to_string(),
+                },
+                reply: Reply {
+                    text: "Added LICENSE.md".to_string(),
+                    session_id: None,
+                },
+            },
+            Instant::now(),
+        );
+
+        assert!(!app.actors[1].busy);
+        assert!(!app.actors[1].todo.contains(&"add license.md".to_string()));
+        assert!(app.log.iter().any(|line| {
+            line.contains("Byte finished in") && line.contains("Added LICENSE.md")
+        }));
+    }
+
+    #[tokio::test]
+    async fn tasks_for_a_busy_agent_run_after_it_finishes() {
+        let (mut app, _rx) = App::new(Config::default());
+        app.send_user(0, "first task".to_string());
+        app.send_user(0, "second task".to_string());
+
+        assert!(app.actors[0].busy);
+        assert!(app
+            .task_queue
+            .iter()
+            .any(|(id, task)| *id == 0 && task == "second task"));
+
+        app.handle_event(
+            AgentEvent::Reply {
+                actor_id: 0,
+                kind: AskKind::Task {
+                    actor_id: 0,
+                    task: "first task".to_string(),
+                },
+                reply: Reply {
+                    text: "First task done".to_string(),
+                    session_id: None,
+                },
+            },
+            Instant::now(),
+        );
+
+        assert!(app.task_queue.is_empty());
+        assert!(!app.actors[0].todo.contains(&"first task".to_string()));
+        assert!(app.actors[0].todo.contains(&"second task".to_string()));
+        assert!(app.actors[0].busy);
+    }
+
+    #[test]
+    fn startup_log_announces_the_project_folder() {
+        let cfg = Config::default();
+        let expected = cfg.workdir.display().to_string();
+        let (app, _rx) = App::new(cfg);
+        assert!(app.log.iter().any(|line| line == &format!("Working folder: {expected}")));
+    }
+
     #[test]
     fn idle_actors_show_random_chatter_bubbles() {
         let (mut app, _rx) = App::new(Config::default());
@@ -1146,8 +1284,8 @@ mod tests {
         assert!(app.log.iter().any(|line| line.contains("tasks need approval")));
     }
 
-    #[test]
-    fn y_approves_a_waiting_task_directly() {
+    #[tokio::test]
+    async fn y_approves_a_waiting_task_directly() {
         let (mut app, _rx) = App::new(Config::default());
         app.send_broadcast("approval: publish the docs".to_string());
         app.handle_key(KeyEvent::from(KeyCode::Char('y')));
@@ -1157,8 +1295,8 @@ mod tests {
         assert!(app.log.iter().any(|line| line.contains("You approved Ada")));
     }
 
-    #[test]
-    fn secretary_can_approve_a_waiting_task_via_direct_message() {
+    #[tokio::test]
+    async fn secretary_can_approve_a_waiting_task_via_direct_message() {
         let (mut app, _rx) = App::new(Config::default());
         app.send_broadcast("approval: publish the docs".to_string());
         app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
@@ -1215,8 +1353,8 @@ mod tests {
         assert!(app.log.iter().any(|line| line.contains("heads back to their office")));
     }
 
-    #[test]
-    fn entering_a_message_sends_everyone_back_to_their_offices() {
+    #[tokio::test]
+    async fn entering_a_message_sends_everyone_back_to_their_offices() {
         let (mut app, _rx) = App::new(Config::default());
         app.player = (9, 20);
         app.handle_key(KeyEvent::from(KeyCode::Char('t')));
@@ -1439,35 +1577,6 @@ mod tests {
             app.log
                 .iter()
                 .any(|line| line.contains("You -> Malfoid: draft the brief"))
-        );
-    }
-
-    #[test]
-    fn secretary_relays_agent_replies_to_the_owner() {
-        let (mut app, _rx) = App::new(Config::default());
-        app.handle_event(
-            AgentEvent::Reply {
-                actor_id: 0,
-                kind: AskKind::User(0),
-                reply: Reply {
-                    text: "Research notes are ready".to_string(),
-                    session_id: None,
-                },
-            },
-            Instant::now(),
-        );
-
-        assert!(
-            app.log
-                .iter()
-                .any(|line| line == "Secretary: Ada says: Research notes are ready")
-        );
-        assert_eq!(
-            app.actors[SECRETARY_ID]
-                .bubble
-                .as_ref()
-                .map(|b| b.text.as_str()),
-            Some("Ada says: Research notes are ready")
         );
     }
 

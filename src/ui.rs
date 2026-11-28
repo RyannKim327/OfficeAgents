@@ -727,7 +727,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from("☕ and 💻 occupy two cells."),
         Line::from("Activity staff lines read name: role|room; logs scroll at the bottom."),
         Line::from("The Activity panel on the right shows what you and the agents do."),
-        Line::from("Malfoid the secretary brings you updates; T assigns tasks directly."),
+        Line::from("Assigned tasks are performed with tools in the current project folder."),
         Line::from("The office manager walks to coworkers and asks for updates."),
         Line::from("Your meeting messages reach the next speaker in turn."),
         Line::from("Replies come from opencode using your terminal credentials."),

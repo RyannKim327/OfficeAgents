@@ -7,11 +7,17 @@ use tokio::{
     sync::mpsc,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AskKind {
-    User(usize),
+    Task { actor_id: usize, task: String },
     AutoStart { from: usize, to: usize },
     AutoReply { from: usize, to: usize },
+}
+
+impl AskKind {
+    pub fn is_task(&self) -> bool {
+        matches!(self, Self::Task { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,18 +81,21 @@ async fn ask(cfg: &Config, req: &AskRequest) -> Result<Reply, String> {
     if let Some(model) = &cfg.model {
         cmd.arg("-m").arg(model);
     }
-    cmd.arg("--agent")
-        .arg(cfg.agent.as_deref().unwrap_or(&req.agent));
-
-    if let Some(dir) = &cfg.workdir {
-        cmd.arg("--dir").arg(dir);
+    let is_task = req.kind.is_task();
+    if is_task {
+        cmd.arg("--auto");
+    } else {
+        cmd.arg("--agent")
+            .arg(cfg.agent.as_deref().unwrap_or(&req.agent));
     }
-    if let Some(session) = &req.session_id {
+
+    cmd.arg("--dir").arg(&cfg.workdir);
+    if !is_task && let Some(session) = &req.session_id {
         cmd.arg("--session").arg(session);
     } else {
         cmd.arg("--title").arg(&req.title);
     }
-    cmd.arg(build_prompt(req));
+    cmd.arg(build_prompt(cfg, req));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -171,7 +180,23 @@ async fn ask(cfg: &Config, req: &AskRequest) -> Result<Reply, String> {
     Ok(Reply { text, session_id })
 }
 
-fn build_prompt(req: &AskRequest) -> String {
+fn build_prompt(cfg: &Config, req: &AskRequest) -> String {
+    if let AskKind::Task { task, .. } = &req.kind {
+        return format!(
+            "You are {name}, the {role} in a very small AI office. The owner has given you real work to do.\n\
+             Project folder: {workdir}\n\
+             Task: {task}\n\n\
+             Complete the task in that folder using your tools: create, edit, or delete files and run commands \
+             as needed. Actually make the changes; do not just describe them. Do not write outside the project folder.\n\
+             When you are done, reply out loud as {name} with one or two short plain-text sentences (at most 160 \
+             characters) saying what you did and which files changed. No markdown, no quotes, no stage directions.",
+            name = req.name,
+            role = req.role,
+            workdir = cfg.workdir.display(),
+            task = task,
+        );
+    }
+
     let context = if req.context.is_empty() {
         "none".to_string()
     } else {
@@ -252,5 +277,51 @@ mod tests {
     #[test]
     fn strips_thinking_blocks() {
         assert_eq!(clean_reply("<think>plan</think>\nShip it.\n"), "Ship it.");
+    }
+
+    #[test]
+    fn task_prompt_names_the_project_folder_and_asks_for_real_changes() {
+        let cfg = Config {
+            workdir: std::path::PathBuf::from("/tmp/example-project"),
+            ..Config::default()
+        };
+        let req = AskRequest {
+            kind: AskKind::Task {
+                actor_id: 1,
+                task: "add license.md".to_string(),
+            },
+            actor_id: 1,
+            name: "Byte",
+            role: "Programmer",
+            agent: "office-programmer".to_string(),
+            session_id: None,
+            message: "add license.md".to_string(),
+            title: "office-task:Byte".to_string(),
+            context: Vec::new(),
+        };
+        let prompt = build_prompt(&cfg, &req);
+        assert!(prompt.contains("/tmp/example-project"));
+        assert!(prompt.contains("add license.md"));
+        assert!(prompt.contains("create, edit, or delete files"));
+        assert!(req.kind.is_task(), "task kind must enable tool use");
+    }
+
+    #[test]
+    fn chat_prompt_stays_in_character_without_tools() {
+        let cfg = Config::default();
+        let req = AskRequest {
+            kind: AskKind::AutoStart { from: 16, to: 0 },
+            actor_id: 0,
+            name: "Ada",
+            role: "Researcher",
+            agent: "office-researcher".to_string(),
+            session_id: None,
+            message: "hello".to_string(),
+            title: "office-chat:Ada".to_string(),
+            context: Vec::new(),
+        };
+        let prompt = build_prompt(&cfg, &req);
+        assert!(prompt.contains("no tool calls"));
+        assert!(!req.kind.is_task());
     }
 }

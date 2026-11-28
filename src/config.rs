@@ -5,7 +5,7 @@ pub struct Config {
     pub opencode_bin: String,
     pub model: Option<String>,
     pub agent: Option<String>,
-    pub workdir: Option<PathBuf>,
+    pub workdir: PathBuf,
     pub auto_interval: Duration,
     pub tick: Duration,
     pub no_auto: bool,
@@ -18,7 +18,10 @@ impl Default for Config {
                 .unwrap_or_else(|_| "opencode".to_string()),
             model: env::var("OPENCODE_MODEL").ok(),
             agent: env::var("OPENCODE_AGENT").ok(),
-            workdir: env::var("OFFICE_WORKDIR").ok().map(PathBuf::from),
+            workdir: env::var("OFFICE_WORKDIR")
+                .ok()
+                .map(|raw| resolve_path(&raw))
+                .unwrap_or_else(|| env::current_dir().unwrap_or_default()),
             auto_interval: Duration::from_secs(env_u64("OFFICE_AUTO_INTERVAL", 45)),
             tick: Duration::from_millis(env_u64("OFFICE_TICK_MS", 120)),
             no_auto: env_bool("OFFICE_NO_AUTO"),
@@ -41,7 +44,7 @@ impl Config {
                     cfg.opencode_bin = value(&mut args, "--opencode-bin")?;
                 }
                 "--workdir" => {
-                    cfg.workdir = Some(PathBuf::from(value(&mut args, "--workdir")?));
+                    cfg.workdir = resolve_path(&value(&mut args, "--workdir")?);
                 }
                 "--auto-interval" => {
                     let raw = value(&mut args, "--auto-interval")?;
@@ -70,7 +73,7 @@ impl Config {
          Options:\n\
            --model <provider/model>   Model passed to opencode (or OPENCODE_MODEL)\n\
            --agent <name>             Override the role agent for every actor\n\
-           --workdir <path>           Directory opencode works in (or OFFICE_WORKDIR)\n\
+            --workdir <path>           Project folder for tasks (default: current folder)\n\
            --opencode-bin <path>      opencode executable (or OFFICE_OPENCODE_BIN)\n\
            --auto-interval <secs>     Seconds between agent-to-agent chats (default 45)\n\
            --tick-ms <ms>             Simulation tick (default 120)\n\
@@ -83,6 +86,15 @@ impl Config {
 
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next().ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn resolve_path(raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        env::current_dir().unwrap_or_default().join(path)
+    }
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {

@@ -36,14 +36,14 @@ cargo run -- --auto-interval 60 --tick-ms 120
 
 Environment variables: `OPENCODE_MODEL`, `OPENCODE_AGENT`, `OFFICE_OPENCODE_BIN`, `OFFICE_WORKDIR`, `OFFICE_AUTO_INTERVAL`, `OFFICE_TICK_MS`, `OFFICE_NO_AUTO`.
 
-`--workdir` is the directory opencode works in. This is how you can point agents at a real project when assigning documentation or implementation tasks.
+By default, agents work in the folder you launch the app from. Use `--workdir` (or `OFFICE_WORKDIR`) to point them at a different project; relative paths are resolved from the launch folder.
 
 ## Controls
 
 | Key | Action |
 | --- | --- |
 | `WASD` / arrows | Move the owner |
-| `T` | Call the team to the meeting room, then type one task for everyone |
+| `T` | Call the team, then type a task that one agent carries out in the project folder |
 | `E` | Meet two available people in your current room, or speak into an active meeting |
 | `Space` | Direct message Malfoid the secretary |
 | `U` | Ask Malfoid for a progress update, including pending approvals |
@@ -64,14 +64,14 @@ The bottom bar always shows the shortcuts. Activity log lines scroll with the mo
 - Later random staff stay in their own rooms but take turns visiting the cafeteria.
 - `E` is room-local: it only starts a conversation between people in the room the owner is standing in.
 - Staff show random idle bubbles, including rants and coffee/tea breaks.
-- Todo lists start with a role-specific task and grow when the owner assigns work.
+- Todo lists start with a role-specific task and grow when the owner assigns work. A task is removed from the todo list when the agent reports it finished.
 - Tasks containing words like “approval”, “approve”, “sign off”, or “permission” are queued for approval instead of being started. Press `Y` to approve the oldest one directly, or send `approve` to Malfoid with `Space` to approve through your secretary. `U` reports pending approvals, and `P` marks them with `[approval]`.
 
 ## How agent calls work
 
-`src/opencode.rs` spawns `opencode run --format json`, selects the persona with `--agent`, optionally applies `--model` and `--dir`, and streams JSON lines back into the TUI. Replies are shown as actor bubbles and activity-log entries. Session ids are reused so an actor can continue the same conversation.
+`src/opencode.rs` spawns `opencode run --format json`, applies `--model` and `--dir <project folder>`, and streams JSON lines back into the TUI. Replies are shown as actor bubbles and activity-log entries.
 
-This means you can assign tasks such as “write README for this project”, but the result is delivered as a chat reply. To write files, the agent prompt must explicitly ask for it and opencode must have permission in the selected workdir.
+Casual office chats use the persona agents in `.opencode/agents/` and cannot touch files. Assigned work (typed with `T` or sent as a direct message with `Space`) runs as a real task: a fresh session with opencode's default agent, tool use enabled and permissions auto-approved, working only in the project folder. For example, typing `add LICENSE` with `T` makes the agent create that file in the project; it then reports what changed. A team task is executed by one agent at a time to avoid conflicting edits, while direct messages are executed by the person you message. Approved tasks are executed too.
 
 ## Project layout
 
@@ -90,3 +90,7 @@ This means you can assign tasks such as “write README for this project”, but
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
