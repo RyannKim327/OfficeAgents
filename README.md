@@ -1,6 +1,6 @@
 # Office Agents
 
-A terminal TUI that simulates a small AI office. You play the owner, walking through a floor plan while agents work, take coffee/cafeteria breaks, chat, and run tasks through [opencode](https://opencode.ai).
+A terminal TUI that simulates a small AI office in an isometric 3D-style view. You play the owner, walking through the floor plan while agents work, take coffee/cafeteria breaks, chat, and run tasks through [opencode](https://opencode.ai).
 
 The simulation is visual and interactive; real replies come from `opencode run` using the credentials already available in your terminal. The app never reads, stores, or prints API keys.
 
@@ -79,7 +79,7 @@ Casual office chats use the persona agents in `.opencode/agents/` and cannot tou
 - `src/app.rs` — key handling, meetings, tasks, scheduling, agent events.
 - `src/actors.rs` — actor roster, states, bubbles, movement, todo lists.
 - `src/world.rs` — floor plan, doors, rooms, decor, pathfinding.
-- `src/ui.rs` — map, activity panel, overlays, footer.
+- `src/ui.rs` — isometric map, activity panel, overlays, footer.
 - `src/config.rs` — CLI and environment configuration.
 - `src/opencode.rs` — opencode process integration.
 - `.opencode/agents/` — persona prompts.

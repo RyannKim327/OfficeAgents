@@ -27,61 +27,56 @@ fn set_cell(rows: &mut [Vec<Span<'static>>], y: usize, x: usize, ch: char, style
     }
 }
 
-fn paint_wall(
-    rows: &mut [Vec<Span<'static>>],
-    y_range: (usize, usize),
-    x_range: (usize, usize),
-    glyph: char,
-    style: Style,
-    horizontal_fill: char,
-) {
-    let (y_start, y_end) = y_range;
-    let (x_start, x_end) = x_range;
-    for y in y_start..y_end {
-        for x in x_start..x_end {
-            let ch = if y > y_start {
-                ' '
-            } else if x == x_start {
-                glyph
-            } else {
-                horizontal_fill
-            };
-            set_cell(rows, y, x, ch, style);
+const TILE_COLS: i16 = 2;
+const WALL_HEIGHT: i16 = 2;
+
+struct IsoView {
+    x_scale: f32,
+    y_scale: f32,
+    y_shift: i16,
+    width: i16,
+    height: i16,
+}
+
+impl IsoView {
+    fn new(area: Rect) -> Self {
+        let span = (WORLD_W + WORLD_H) as f32;
+        let width = area.width as i16;
+        let height = area.height as i16;
+        Self {
+            x_scale: (width - TILE_COLS).max(1) as f32 / span,
+            y_scale: (height - WALL_HEIGHT - 4).max(1) as f32 / span,
+            y_shift: WALL_HEIGHT + 1,
+            width,
+            height,
         }
+    }
+
+    fn project(&self, pos: Pos) -> (i16, i16) {
+        let x = ((pos.0 + pos.1) as f32 * self.x_scale).round() as i16;
+        let y = ((WORLD_W - 1 - pos.0 + pos.1) as f32 * self.y_scale).round() as i16 + self.y_shift;
+        (x, y)
     }
 }
 
-fn paint_symbol(
-    rows: &mut [Vec<Span<'static>>],
-    y_range: (usize, usize),
-    x_range: (usize, usize),
-    symbol: char,
+struct Draw {
+    depth: i32,
+    order: i32,
+    x: i16,
+    y: i16,
+    ch: char,
     style: Style,
-    decor: bool,
-) {
-    let (y_start, y_end) = y_range;
-    let (x_start, x_end) = x_range;
-    let floor_style = Style::default().fg(Color::DarkGray).bg(Color::Black);
-    let width = symbol.width().unwrap_or(1).max(1);
+}
 
-    for y in y_start..y_end {
-        if width > 1 && x_start + width <= rows[y].len() {
-            set_cell(rows, y, x_start, symbol, style);
-            for x in x_start + width..x_end {
-                set_cell(rows, y, x, FLOOR, floor_style);
-            }
-        } else {
-            let ch = if width > 1 { FLOOR } else { symbol };
-            for x in x_start..x_end {
-                set_cell(rows, y, x, ch, style);
-            }
-        }
-        if decor && y > y_start {
-            for x in x_start..x_end {
-                set_cell(rows, y, x, FLOOR, floor_style);
-            }
-        }
-    }
+fn push(draws: &mut Vec<Draw>, depth: i32, order: i32, x: i16, y: i16, ch: char, style: Style) {
+    draws.push(Draw {
+        depth,
+        order,
+        x,
+        y,
+        ch,
+        style,
+    });
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -163,107 +158,121 @@ fn draw_map(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let label_style = Style::default()
-        .fg(Color::White)
-        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    let mut rows: Vec<Vec<Span<'static>>> =
-        vec![vec![Span::raw(" "); area.width as usize]; area.height as usize];
+    let view = IsoView::new(area);
+    let floor_style = Style::default().fg(Color::DarkGray).bg(Color::Black);
+    let cap_style = Style::default().fg(Color::Gray).bg(Color::Black);
+    let face_style = Style::default()
+        .fg(Color::DarkGray)
+        .bg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+    let mut draws = Vec::new();
 
     for world_y in 0..WORLD_H {
-        let y_start = span_start(world_y, WORLD_H - 1, area.height - 1);
-        let y_end = span_end(world_y, WORLD_H - 1, area.height - 1).min(area.height);
-        if y_start >= y_end {
-            continue;
-        }
-
-        let mut label_until = -1i16;
         for world_x in 0..WORLD_W {
-            if world_x <= label_until {
-                continue;
-            }
-            let x_start = span_start(world_x, WORLD_W - 1, area.width - 1);
-            let x_end = span_end(world_x, WORLD_W - 1, area.width - 1).min(area.width);
-            if x_start >= x_end {
+            let pos = (world_x, world_y);
+            let (sx, sy) = view.project(pos);
+            let depth = i32::from(world_x + world_y);
+
+            if app.world.is_wall(pos) {
+                let horizontal = app.world.wall_horizontal_fill(pos) == '─';
+                let (cap, left, right) = if horizontal {
+                    ('▄', '█', '█')
+                } else {
+                    ('▀', '▐', '▌')
+                };
+                push(&mut draws, depth, 2, sx, sy - WALL_HEIGHT, cap, cap_style);
+                push(
+                    &mut draws,
+                    depth,
+                    2,
+                    sx + 1,
+                    sy - WALL_HEIGHT,
+                    cap,
+                    cap_style,
+                );
+                push(&mut draws, depth, 3, sx, sy - 1, left, face_style);
+                push(&mut draws, depth, 3, sx + 1, sy - 1, right, face_style);
                 continue;
             }
 
-            if let Some(label) = app.world.label_at((world_x, world_y)) {
-                let length = label.chars().count() as i16;
-                label_until = world_x + length - 1;
-                for (offset, ch) in label.chars().enumerate() {
-                    let sx = x_start + offset as u16;
-                    if sx >= area.width {
-                        break;
-                    }
-                    rows[y_start as usize][sx as usize] = Span::styled(ch.to_string(), label_style);
-                }
-            } else {
-                let (symbol, style) = app.world.symbol_at((world_x, world_y));
-                if app.world.is_wall((world_x, world_y)) {
-                    let horizontal = app.world.wall_horizontal_fill((world_x, world_y));
-                    paint_wall(
-                        &mut rows,
-                        (y_start as usize, y_end as usize),
-                        (x_start as usize, x_end as usize),
-                        symbol,
-                        style,
-                        horizontal,
-                    );
-                } else {
-                    paint_symbol(
-                        &mut rows,
-                        (y_start as usize, y_end as usize),
-                        (x_start as usize, x_end as usize),
-                        symbol,
-                        style,
-                        symbol != FLOOR,
-                    );
-                }
+            push(&mut draws, depth, 0, sx, sy, '·', floor_style);
+            push(&mut draws, depth, 0, sx + 1, sy, '·', floor_style);
+            let (symbol, style) = app.world.symbol_at(pos);
+            if symbol != FLOOR {
+                push(&mut draws, depth, 1, sx, sy - 1, symbol, style);
             }
         }
     }
 
     let talk_target = Some(app.task_target());
     for actor in &app.actors {
-        if let Some((x, y)) = screen_pos(actor.pos, area) {
-            let mut style = Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD);
-            if talk_target == Some(actor.id) {
-                style = style.fg(Color::Black).bg(Color::Gray);
-            }
-            set_cell(
-                &mut rows,
-                y as usize,
-                x as usize,
-                actor.display_glyph(),
-                style,
-            );
+        let (sx, sy) = view.project(actor.pos);
+        let mut style = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+        if talk_target == Some(actor.id) {
+            style = style.fg(Color::Black).bg(Color::Gray);
         }
+        push(
+            &mut draws,
+            i32::from(actor.pos.0 + actor.pos.1) + 2,
+            4,
+            sx,
+            sy - 2,
+            actor.display_glyph(),
+            style,
+        );
     }
-    if let Some((x, y)) = screen_pos(app.player, area) {
+    let (px, py) = view.project(app.player);
+    push(
+        &mut draws,
+        i32::from(app.player.0 + app.player.1) + 2,
+        4,
+        px,
+        py - 2,
+        '👤',
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    draws.sort_by_key(|draw| (draw.depth, draw.order));
+    let mut rows: Vec<Vec<Span<'static>>> =
+        vec![vec![Span::raw(" "); area.width as usize]; area.height as usize];
+    for draw in draws {
+        if draw.x < 0 || draw.y < 0 || draw.x >= view.width || draw.y >= view.height {
+            continue;
+        }
         set_cell(
             &mut rows,
-            y as usize,
-            x as usize,
-            '👤',
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            draw.y as usize,
+            draw.x as usize,
+            draw.ch,
+            draw.style,
         );
     }
 
-    for x in 0..area.width as usize {
-        let mut previous_wall = false;
-        for row in rows.iter_mut().take(area.height as usize) {
-            let cell = &mut row[x];
-            let is_wall = matches!(cell.content.as_ref(), "│" | "─");
-            if is_wall && previous_wall {
-                *cell = Span::raw(" ");
-                previous_wall = false;
-            } else {
-                previous_wall = is_wall;
+    let label_style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    for world_y in 0..WORLD_H {
+        for world_x in 0..WORLD_W {
+            let Some(label) = app.world.label_at((world_x, world_y)) else {
+                continue;
+            };
+            let (sx, sy) = view.project((world_x, world_y));
+            let length = label.chars().count() as i16;
+            let label_x = sx.clamp(0, view.width.saturating_sub(length));
+            let label_y = (sy - WALL_HEIGHT - 1).clamp(1, view.height.saturating_sub(2));
+            for (offset, ch) in label.chars().enumerate() {
+                set_cell(
+                    &mut rows,
+                    label_y as usize,
+                    (label_x + offset as i16) as usize,
+                    ch,
+                    label_style,
+                );
             }
         }
     }
@@ -275,9 +284,9 @@ fn draw_map(frame: &mut Frame, area: Rect, app: &App) {
         let Some(bubble) = &actor.bubble else {
             continue;
         };
-        let Some((x, y)) = screen_pos(actor.pos, area) else {
-            continue;
-        };
+        let (sx, sy) = view.project(actor.pos);
+        let x = area.x + sx.max(0) as u16;
+        let y = area.y + (sy - 2).max(0) as u16;
         let width = area.width.min(34);
         let text_width = width.saturating_sub(2) as usize;
         let height = if bubble.text.chars().count() > text_width {
@@ -749,30 +758,6 @@ fn popup_width(available: u16, min: u16, max: u16) -> u16 {
     }
 }
 
-fn world_to_screen(value: i16, world_max: i16, screen_max: u16) -> i32 {
-    if world_max == 0 {
-        return 0;
-    }
-    i32::from(value) * i32::from(screen_max) / i32::from(world_max)
-}
-
-fn span_start(world: i16, world_max: i16, screen_max: u16) -> u16 {
-    world_to_screen(world, world_max, screen_max).clamp(0, i32::from(screen_max)) as u16
-}
-
-fn span_end(world: i16, world_max: i16, screen_max: u16) -> u16 {
-    (world_to_screen(world + 1, world_max, screen_max).clamp(0, i32::from(screen_max) + 1)) as u16
-}
-
-fn screen_pos(pos: Pos, area: Rect) -> Option<(u16, u16)> {
-    let x = world_to_screen(pos.0, WORLD_W - 1, area.width.saturating_sub(1));
-    let y = world_to_screen(pos.1, WORLD_H - 1, area.height.saturating_sub(1));
-    if !(0..i32::from(area.width)).contains(&x) || !(0..i32::from(area.height)).contains(&y) {
-        return None;
-    }
-    Some((area.x + x as u16, area.y + y as u16))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,8 +932,8 @@ mod tests {
         assert!(log_width > 0);
         let boundary = 80 - log_width;
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(boundary - 1, 0)].symbol(), "─");
-        assert_ne!(buffer[(boundary, 0)].symbol(), "█");
+        assert!(matches!(buffer[(boundary, 1)].symbol(), "│" | "╭" | "╰"));
+        assert_ne!(buffer[(boundary - 1, 1)].symbol(), "█");
     }
 
     #[test]
@@ -1005,45 +990,50 @@ mod tests {
     }
 
     #[test]
-    fn vertical_wall_spans_are_single() {
+    fn walls_have_isometric_caps_and_faces() {
         let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         let (app, _rx) = App::new(Config::default());
         terminal.draw(|frame| draw(frame, &app)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let mut found = false;
-        for x in 0..64.min(buffer.area.width) {
+        let boundary = 80 - activity_width(80);
+        let mut caps = 0;
+        let mut faces = 0;
+        for x in 0..boundary {
             for y in 0..buffer.area.height.saturating_sub(1) {
-                if buffer[(x, y)].symbol() == "│" {
-                    found = true;
-                    assert_ne!(buffer[(x, y + 1)].symbol(), "│");
-                    assert_ne!(buffer[(x, y + 1)].symbol(), "─");
+                match buffer[(x, y)].symbol() {
+                    "▄" | "▀" => caps += 1,
+                    "█" | "▐" | "▌" => faces += 1,
+                    _ => {}
                 }
             }
         }
-        assert!(found);
+        assert!(caps > 0, "no isometric wall caps");
+        assert!(faces > 0, "no isometric wall faces");
     }
 
     #[test]
-    fn office_walls_reach_the_terminal_edges() {
-        assert_eq!(span_start(0, WORLD_W - 1, 79), 0);
-        assert_eq!(span_end(WORLD_W - 1, WORLD_W - 1, 79), 80);
-        assert_eq!(span_start(0, WORLD_H - 1, 23), 0);
-        assert_eq!(span_end(WORLD_H - 1, WORLD_H - 1, 23), 24);
-        assert_eq!(
-            screen_pos((WORLD_W - 1, WORLD_H - 1), Rect::new(0, 0, 80, 24)),
-            Some((79, 23))
-        );
+    fn isometric_projection_fits_the_map_area() {
+        let area = Rect::new(0, 0, 80, 40);
+        let view = IsoView::new(area);
+        let (left, _) = view.project((0, 0));
+        let (_, top) = view.project((WORLD_W - 1, 0));
+        let (right, _) = view.project((WORLD_W - 1, WORLD_H - 1));
+        let (_, bottom) = view.project((0, WORLD_H - 1));
+        assert_eq!(left, 0);
+        assert_eq!(top, view.y_shift);
+        assert!(right < view.width - 1);
+        assert!(bottom < view.height - 1);
     }
 
     #[test]
-    fn every_visible_world_cell_has_a_screen_span() {
-        for world in 0..WORLD_W {
-            assert!(span_end(world, WORLD_W - 1, 79) > span_start(world, WORLD_W - 1, 79));
-        }
-        for world in 0..WORLD_H {
-            assert!(span_end(world, WORLD_H - 1, 23) > span_start(world, WORLD_H - 1, 23));
-        }
+    fn isometric_view_looks_from_research_lab_toward_owner_office() {
+        let view = IsoView::new(Rect::new(0, 0, 80, 40));
+        let lab = view.project((5, 20));
+        let owner = view.project((59, 3));
+        assert!(owner.1 < lab.1, "owner office should be farther away");
+        assert!(owner.0 > lab.0, "owner office should be to the right");
+        assert!(view.project((10, 5)).0 > view.project((5, 5)).0);
+        assert!(view.project((5, 10)).0 > view.project((5, 5)).0);
     }
 }
-
